@@ -1,0 +1,8 @@
+{
+  "appId": "com.obdpersonal.utility",
+  "appName": "OBD Personal Utility",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true
+  }
+}

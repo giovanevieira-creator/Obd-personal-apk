@@ -1,0 +1,17 @@
+{
+  "name": "obd-personal-utility",
+  "version": "1.0.0",
+  "description": "OBD Personal Utility \u2014 Scanner OBD2 Bluetooth Cl\u00e1ssico (BT 3.0), BLE e Wi-Fi TCP",
+  "private": true,
+  "scripts": {
+    "setup:android": "node scripts/setup-android.js",
+    "sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}
