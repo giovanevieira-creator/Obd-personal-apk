@@ -790,8 +790,9 @@
             <option value="ATSP0">Automático (ATSP0 — Recomendado)</option>
             <option value="ATSP6">ISO 15765-4 CAN (11-bit, 500 kbaud)</option>
             <option value="ATSP7">ISO 15765-4 CAN (29-bit, 500 kbaud)</option>
-            <option value="ATSP3">ISO 9141-2 (K-Line)</option>
-            <option value="ATSP5">ISO 14230-4 KWP (Fast Init)</option>
+            <option value="ATSP5">ISO 14230-4 KWP (Fast Init — VW/Flex)</option>
+            <option value="ATSP4">ISO 14230-4 KWP (5-Baud Init — VW MK4)</option>
+            <option value="ATSP3">ISO 9141-2 (K-Line — Carros antigos)</option>
           </select>
         </div>
         <button id="listClassicBtBtn" class="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white font-bold text-sm transition flex items-center justify-center gap-2">
@@ -1392,14 +1393,46 @@
     }
 
     let nativeListenersReady = false;
+    let elmWaiter = null;
+    let elmChain = Promise.resolve();
+
+    function resolveElmWaiter(respText) {
+      if (elmWaiter) {
+        const w = elmWaiter;
+        elmWaiter = null;
+        clearTimeout(w.timer);
+        w.resolve(respText || '');
+      }
+    }
+
+    function sendElmWait(rawSendFn, cmd, timeoutMs = 4000) {
+      const run = () => new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (elmWaiter && elmWaiter.resolve === resolve) {
+            elmWaiter = null;
+          }
+          resolve('TIMEOUT');
+        }, timeoutMs);
+        elmWaiter = { resolve, timer };
+        Promise.resolve(rawSendFn(cmd)).catch(() => {
+          resolveElmWaiter('ERR');
+        });
+      });
+      elmChain = elmChain.then(run, run);
+      return elmChain;
+    }
+
     function ensureNativeListeners() {
       const native = getObdNative();
       if (!native || nativeListenersReady) return;
       nativeListenersReady = true;
       native.addListener('obdData', (ev) => {
-        if (ev && ev.data) parseBleElmResponse(ev.data);
+        const txt = (ev && ev.data) ? ev.data : '';
+        parseBleElmResponse(txt);
+        resolveElmWaiter(txt);
       });
       native.addListener('obdDisconnected', () => {
+        resolveElmWaiter('DISCONNECTED');
         if (state.connectionType === 'bt-classic' || state.connectionType === 'wifi-tcp') {
           disconnectAdapter(false);
           showToast('Adaptador OBD2 desconectado.', 'warn');
@@ -1407,22 +1440,63 @@
       });
     }
 
-    async function sendNativeCommand(cmd) {
+    async function sendNativeCommand(cmd, timeoutMs = 4000) {
       const native = getObdNative();
-      if (!native) return;
-      await native.sendCommand({ command: cmd.trim() });
+      if (!native) return '';
+      return sendElmWait((c) => native.sendCommand({ command: c.trim() }), cmd, timeoutMs);
     }
 
-    async function initElmAdapter(sendFn) {
-      const proto = document.getElementById('bleProtocolSelect').value || 'ATSP0';
-      const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-      await sendFn('ATZ'); await delay(450);
-      await sendFn('ATE0'); await delay(200);
-      await sendFn('ATL0'); await delay(200);
-      await sendFn('ATS1'); await delay(200);
-      await sendFn(proto); await delay(260);
-      await sendFn('ATRV'); await delay(240);
-      await sendFn('0902');
+    async function initElmAdapter(rawSendFn) {
+      state.elmInitializing = true;
+      state.ecuLocked = false;
+      stopLiveLoop();
+      const selectedProto = document.getElementById('bleProtocolSelect').value || 'ATSP0';
+      appendTerminalLine('>>> Inicializando ELM327 (aguardando ECU)...', 'sys');
+      await sendElmWait(rawSendFn, 'ATZ', 3500);
+      await sendElmWait(rawSendFn, 'ATE0', 1500);
+      await sendElmWait(rawSendFn, 'ATL0', 1500);
+      await sendElmWait(rawSendFn, 'ATS1', 1500);
+      await sendElmWait(rawSendFn, 'ATST FF', 1500); // Timeout máximo do ELM327 para K-Line/KWP
+      await sendElmWait(rawSendFn, 'ATRV', 2000);
+
+      // Lista de protocolos a tentar sem interromper o SEARCHING
+      const candidates = selectedProto === 'ATSP0'
+        ? [
+            { cmd: 'ATSP0', label: 'Automático (ATSP0)' },
+            { cmd: 'ATSP5', label: 'KWP2000 Fast Init (ATSP5)' },
+            { cmd: 'ATSP4', label: 'KWP2000 5-Baud (ATSP4)' },
+            { cmd: 'ATSP3', label: 'ISO 9141-2 K-Line (ATSP3)' },
+            { cmd: 'ATSP6', label: 'CAN 11-bit 500k (ATSP6)' },
+          ]
+        : [{ cmd: selectedProto, label: selectedProto }];
+
+      let locked = false;
+      for (const p of candidates) {
+        if (!state.connected) break;
+        appendTerminalLine(`>>> Testando protocolo: ${p.label}...`, 'sys');
+        await sendElmWait(rawSendFn, p.cmd, 2000);
+        const resp = await sendElmWait(rawSendFn, '0100', 15000);
+        if (resp && (resp.includes('41 00') || resp.includes('4100'))) {
+          locked = true;
+          state.ecuLocked = true;
+          await sendElmWait(rawSendFn, 'ATDP', 2000);
+          appendTerminalLine(`>>> ECU SINCRONIZADA em ${p.label}!`, 'sys');
+          showToast(`ECU conectada (${p.label})!`, 'success');
+          await sendElmWait(rawSendFn, '0902', 6000);
+          break;
+        }
+      }
+
+      if (!locked) {
+        appendTerminalLine('>>> ECU não respondeu aos protocolos OBD-II padrão. Verifique ignição/motor ligado.', 'sys');
+        showToast('ECU não respondeu. Ligue o motor e veja o log no Terminal ELM327.', 'warn');
+      }
+
+      state.elmInitializing = false;
+      // Só inicia leitura contínua de PIDs se a ECU realmente respondeu (evita SEARCHING... STOPPED!)
+      if (state.ecuLocked) {
+        startLiveLoop();
+      }
     }
 
     async function listPairedClassicDevices() {
@@ -1464,7 +1538,7 @@
         await native.connectBluetooth({ address });
         activateConnection('bt-classic', name || 'Vgate iCar Pro BT 3.0');
         closeConnModal();
-        await initElmAdapter(sendNativeCommand);
+        await initElmAdapter((c) => native.sendCommand({ command: c.trim() }));
         showToast(`Conectado via BT 3.0: ${name}`, 'success');
       } catch (err) {
         showToast(`Falha BT 3.0: ${err.message || err}`, 'error');
@@ -1520,6 +1594,33 @@
       }
 
       const bytes = clean.split(' ').filter((b) => /^[0-9A-F]{2}$/.test(b));
+
+      // Mode 03 Real DTCs (43 XX YY ...)
+      const dtcIdx = bytes.indexOf('43');
+      if (dtcIdx !== -1 && (state.connectionType === 'bt-classic' || state.connectionType === 'wifi-tcp' || state.connectionType === 'ble')) {
+        const prefixes = ['P', 'C', 'B', 'U'];
+        const found = [];
+        for (let i = dtcIdx + 1; i + 1 < bytes.length; i += 2) {
+          const b1 = parseInt(bytes[i], 16);
+          const b2 = parseInt(bytes[i + 1], 16);
+          if (b1 === 0 && b2 === 0) continue;
+          const p = prefixes[(b1 & 0xC0) >> 6];
+          const d1 = (b1 & 0x30) >> 4;
+          const d2 = (b1 & 0x0F).toString(16).toUpperCase();
+          const d3 = ((b2 & 0xF0) >> 4).toString(16).toUpperCase();
+          const d4 = (b2 & 0x0F).toString(16).toUpperCase();
+          found.push(`${p}${d1}${d2}${d3}${d4}`);
+        }
+        if (state.ecus.length === 0) {
+          state.ecus = [{ id: 'ECM', name: 'ECM — Módulo do Motor (Real)', address: '7E0', status: 'ok', dtcs: [] }];
+        }
+        state.ecus[0].dtcs = [...new Set(found)];
+        state.ecus[0].status = found.length ? 'fault' : 'ok';
+        renderEcus();
+        renderImReadiness();
+        return;
+      }
+
       const idx = bytes.indexOf('41');
       if (idx === -1 || idx + 2 >= bytes.length) return;
       const pid = bytes[idx + 1];
@@ -1698,7 +1799,7 @@
       renderGarage();
       renderEcus();
       renderImReadiness();
-      startLiveLoop();
+      if (type === 'sim' || type === 'wifi' || type === 'ble') startLiveLoop();
       updateConnectionUI();
       const veh = getActiveVehicle();
       appendTerminalLine(`>>> Conectado: ${name} (${type.toUpperCase()})`, 'sys');
@@ -1849,13 +1950,15 @@
     }
 
     function tickTelemetry() {
-      if (!state.connected || state.livePaused) return;
+      if (!state.connected || state.livePaused || state.elmInitializing) return;
       if ((state.connectionType === 'ble' && state.bleWriteChar) || state.connectionType === 'bt-classic' || state.connectionType === 'wifi-tcp') {
+        // Nunca disparar PIDs se a ECU não sincronizou, se há comando em espera ou se está no Terminal
+        if (!state.ecuLocked || elmWaiter || state.activeTab === 'terminal') return;
         const realPids = ['010C', '010D', '0105', '0104', 'ATRV'];
         const cmd = realPids[(state.blePollStep || 0) % realPids.length];
         state.blePollStep = ((state.blePollStep || 0) + 1) % realPids.length;
         if (state.connectionType === 'ble') sendBleCommand(cmd).catch(() => {});
-        else sendNativeCommand(cmd).catch(() => {});
+        else sendNativeCommand(cmd, 6000).catch(() => {});
         return;
       }
       const t = state.telemetry;
@@ -2055,10 +2158,33 @@
       lucide.createIcons();
     }
 
-    function runFullSystemScan() {
+    async function runFullSystemScan() {
       if (!state.connected) {
         activateConnection('sim', 'Simulador ELM327 v2.3');
         showToast('Simulador ELM327 ativado automaticamente para varredura.', 'info');
+      }
+      if (state.connectionType === 'bt-classic' || state.connectionType === 'wifi-tcp') {
+        const wrap = document.getElementById('scanProgressWrap');
+        const bar = document.getElementById('scanProgressBar');
+        const pct = document.getElementById('scanProgressPct');
+        const lbl = document.getElementById('scanProgressLabel');
+        wrap.classList.remove('hidden');
+        lbl.textContent = 'Lendo códigos de falha reais da ECU (Modo 03)...';
+        pct.textContent = '50%';
+        bar.style.width = '50%';
+        appendTerminalLine('> 03 (Leitura Real de DTCs)', 'cmd');
+        await sendNativeCommand('03', 8000);
+        pct.textContent = '100%';
+        bar.style.width = '100%';
+        setTimeout(() => {
+          wrap.classList.add('hidden');
+          const ts = new Date().toLocaleTimeString('pt-BR');
+          document.getElementById('lastScanTime').textContent = `Última leitura real às ${ts} • ${countTotalDtcs()} falha(s) encontrada(s)`;
+          renderEcus();
+          renderImReadiness();
+          showToast(`Leitura real concluída: ${countTotalDtcs()} DTC(s).`, 'success');
+        }, 350);
+        return;
       }
 
       const wrap = document.getElementById('scanProgressWrap');
@@ -2433,7 +2559,7 @@
 
       if (state.connectionType === 'bt-classic' || state.connectionType === 'wifi-tcp') {
         try {
-          await sendNativeCommand(cmd);
+          await sendNativeCommand(cmd, 12000);
         } catch (err) {
           appendTerminalLine(`ERRO NATIVO: ${err.message || err}`, 'sys');
         }
@@ -2665,7 +2791,7 @@
             await native.connectWifi({ host: ip, port });
             activateConnection('wifi-tcp', `ELM327 Wi-Fi (${ip}:${port})`);
             closeConnModal();
-            await initElmAdapter(sendNativeCommand);
+            await initElmAdapter((c) => native.sendCommand({ command: c.trim() }));
             showToast(`Conectado via Wi-Fi TCP: ${ip}:${port}`, 'success');
           } catch (err) {
             showToast(`Falha Wi-Fi TCP: ${err.message || err}`, 'error');
